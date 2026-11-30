@@ -245,7 +245,7 @@ function stripInsertedAds(content: string): string {
       const dirChanged = prev.dir !== c.dir;
       if (keyChanged || dirChanged) out.push('#EXT-X-DISCONTINUITY');
     }
-    const keyLine = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
+    const keyLine: string | null = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
     if (keyLine) {
       out.push(keyLine);
       lastKeyLine = keyLine;
