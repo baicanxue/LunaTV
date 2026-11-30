@@ -188,18 +188,28 @@ function stripInsertedAds(content: string): string {
     return content;
   }
 
-  // 标出广告块：短 + (换了一路片源 或 明文夹在加密段之间)
+  // 标出广告块。三条硬条件，任一不满足就不碰（宁可放过广告，也不能误删正片）：
+  //   A. 短：<=90s
+  //   B. 换了片源：目录与前后都不同（正片不会这样）
+  //   C. 加密方式与相邻块不一致：明文夹在 AES 之间，或反过来
   const isAd = chunks.map((c, i) => {
     if (c.dur <= 0 || c.dur > AD_MAX_SECONDS) return false;
     const prev = chunks[i - 1];
     const next = chunks[i + 1];
-    const plain =
-      c.method === 'NONE' || c.method === '';
+    // 必须至少有一侧邻块可对照
+    if (!prev && !next) return false;
+    const aes = c.method.startsWith('AES');
     const prevAes = prev ? prev.method.startsWith('AES') : false;
     const nextAes = next ? next.method.startsWith('AES') : false;
-    const dirChanged =
-      (prev ? prev.dir !== c.dir : false) || (next ? next.dir !== c.dir : false);
-    return dirChanged || (plain && (prevAes || nextAes));
+    // 片头/片尾广告：只缺一侧邻块，规则是「短 + 换了片源 + 加密方式与邻块不同」
+    if (!prev || !next) {
+      const nb = (prev || next)!;
+      const sameCrypt = nb.method.startsWith('AES') === aes;
+      return nb.dir !== c.dir && !sameCrypt;
+    }
+    const switchedSource = prev.dir !== c.dir && next.dir !== c.dir;
+    const cryptoMismatch = prevAes !== aes || nextAes !== aes;
+    return switchedSource || cryptoMismatch;
   });
 
   // 不能把整片剥空
@@ -211,28 +221,42 @@ function stripInsertedAds(content: string): string {
     return content;
   }
 
-  // 重建：保留原始文件头（EXTM3U / VERSION / TARGETDURATION / PLAYLIST-TYPE / MEDIA-SEQUENCE），
-  // 丢掉被剥段和它周围的 DISCONTINUITY，让时间轴连续
+  // 重建：保留原始文件头（EXTM3U / VERSION / TARGETDURATION / PLAYLIST-TYPE / MEDIA-SEQUENCE）
   const head: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
     if (t.startsWith('#EXT-X-DISCONTINUITY') || t.startsWith('#EXTINF:')) break;
-    if (t && !t.startsWith('#EXT-X-KEY:')) head.push(lines[i]);
+    if (t && !t.startsWith('#EXT-X-KEY:')) head.push(t);
   }
   const out: string[] = head.length ? head : ['#EXTM3U'];
-    let lastKeyLine: string | null = null;
-    kept.forEach((c, idx) => {
-      if (idx > 0 && c.disc) out.push('#EXT-X-DISCONTINUITY');
-      // 段块可能靠继承来的密钥（没有自己的 EXT-X-KEY 行），保持与上一块一致
-      const keyLine = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
-      if (keyLine) out.push(keyLine);
-      if (keyLine) lastKeyLine = keyLine;
-      for (const s of c.segs) {
-        out.push(s[0]);
-        out.push(s[1]);
-      }
-    });
-    return out.join('\n');
+
+  // 关键：剥掉广告后必须「无缝」。
+  // 1) 相邻块之间的 DISCONTINUITY 只在密钥方式或片源目录真的变了时才写；
+  //    纯广告造成的分隔一律抹掉，否则播放器重置时间轴 → 进度条跳变、定位不准。
+  // 2) 块之间补齐密钥行：块可能靠继承，自己没有 EXT-X-KEY。
+  let lastKeyLine: string | null = null;
+  for (let i = 0; i < kept.length; i++) {
+    const c = kept[i];
+    const prev = i > 0 ? kept[i - 1] : null;
+    if (prev !== null) {
+      const aes = c.method.startsWith('AES');
+      const prevAes = prev.method.startsWith('AES');
+      const keyChanged = prev.method !== c.method && !(aes && prevAes);
+      const dirChanged = prev.dir !== c.dir;
+      if (keyChanged || dirChanged) out.push('#EXT-X-DISCONTINUITY');
+    }
+    const keyLine = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
+    if (keyLine) {
+      out.push(keyLine);
+      lastKeyLine = keyLine;
+    }
+    for (const s of c.segs) {
+      out.push(s[0]);
+      out.push(s[1]);
+    }
+  }
+  // 结尾补换行，缺了会让部分播放器解析最后一段失败
+  return out.join('\n') + '\n';
 }
 
 function rewriteM3U8Content(content: string, baseUrl: string, allowCORS: boolean) {
