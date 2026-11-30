@@ -54,7 +54,7 @@ export async function GET(request: Request) {
 
       // 剥掉片头广告段（广告与正片之间用 #EXT-X-DISCONTINUITY 分隔，
       // 播放器切到正片时密钥方式变化容易断，表现为广告播完就从头重播、正片出不来）
-      const strippedContent = stripPreRollAd(m3u8Content);
+      const strippedContent = stripInsertedAds(m3u8Content);
 
       // 重写 M3U8 内容
       const modifiedContent = rewriteM3U8Content(strippedContent, baseUrl, allowCORS);
@@ -107,39 +107,132 @@ export async function GET(request: Request) {
 }
 
 /**
- * 去掉 HLS 片头广告段。
+ * 去掉 HLS 里的插播广告段。
  *
- * 部分采集源把「广告段（不加密）+ #EXT-X-DISCONTINUITY + 正片（AES-128 加密）」
- * 拼在同一个 media playlist 里。播放器切到正片时要换密钥，容易在这里失败，
- * 于是认为视频提前结束，表现为「广告播完就从头重播、正片出不来」。
- * 这里把 DISCONTINUITY 之前的内容整段丢弃，只保留正片。
+ * 部分采集源把「广告段（不加密，另一路片源）+ #EXT-X-DISCONTINUITY + 正片（AES-128 加密）」
+ * 拼在同一个 media playlist 里。实测一个成人片结构是：
+ *   0-26s 广告(明文) | 26-2123s 正片(密) | 2123-2149s 中插广告(明文,另一个片源) | 2149-3660s 正片(密)
+ * 播放器每次跨越 DISCONTINUITY 换密钥都容易失败，失败后时间轴错乱 ——
+ * 表现为「播到广告位置往回倒、要手动拖过去」，或片头广告播完从头重播。
+ *
+ * 所以不能只剥片头：凡是「短(<=90s)且与相邻正片不是同一路片源、或明文夹在加密中间」的整段都剥掉。
+ * 阈值 90s 是安全线：真正的正片段不会有这么短又被 DISCONTINUITY 隔开的情况。
  */
-function stripPreRollAd(content: string): string {
-  const marker = '#EXT-X-DISCONTINUITY';
-  const idx = content.indexOf(marker);
-  if (idx < 0) {
+type HlsChunk = {
+  disc: boolean;
+  key: string | null;
+  segs: string[][]; // [EXTINF 行, URI 行]
+  dur: number;
+  dir: string; // 首段 URI 的目录，用来判断是不是另一路片源
+  method: string; // NONE / AES-128 / ''
+};
+
+const AD_MAX_SECONDS = 90;
+
+function parseDir(uri: string): string {
+  const u = uri.split('?')[0];
+  const i = u.lastIndexOf('/');
+  return i > 0 ? u.slice(0, i) : u;
+}
+
+function splitHlsChunks(lines: string[]): HlsChunk[] {
+  const chunks: HlsChunk[] = [];
+  let cur: HlsChunk = {
+    disc: false,
+    key: null,
+    segs: [],
+    dur: 0,
+    dir: '',
+    method: '',
+  };
+  let pendingExtinf: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const line = raw.trim();
+    if (line.startsWith('#EXT-X-DISCONTINUITY')) {
+      chunks.push(cur);
+      cur = { disc: true, key: null, segs: [], dur: 0, dir: '', method: cur.method };
+      pendingExtinf = null;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-KEY:')) {
+      cur.key = raw;
+      const m = line.match(/METHOD=([A-Z0-9-]+)/);
+      cur.method = m ? m[1] : '';
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      pendingExtinf = raw;
+      continue;
+    }
+    if (line && !line.startsWith('#')) {
+      const durMatch = pendingExtinf?.match(/#EXTINF:([\d.]+)/);
+      const dur = durMatch ? parseFloat(durMatch[1]) : 0;
+      cur.dur += dur;
+      if (!cur.dir) cur.dir = parseDir(line);
+      cur.segs.push([pendingExtinf ?? `#EXTINF:${dur},`, raw]);
+      pendingExtinf = null;
+    }
+  }
+  chunks.push(cur);
+  return chunks.filter((c) => c.segs.length > 0);
+}
+
+function stripInsertedAds(content: string): string {
+  if (content.indexOf('#EXT-X-DISCONTINUITY') < 0) {
     return content;
   }
-  // 只有「片头段很短（像广告）且后面还有内容」时才剥。
-  // 有些源是正片在前、广告夹在中间，盲剥会把正片前半段扔掉。
-  const headSeconds = [...content.slice(0, idx).matchAll(/#EXTINF:([\d.]+)/g)]
-    .map((m) => parseFloat(m[1]))
-    .reduce((a, b) => a + b, 0);
-  if (headSeconds <= 0 || headSeconds > 90) {
+  const lines = content.split('\n');
+  const chunks = splitHlsChunks(lines);
+  if (chunks.length < 2) {
     return content;
   }
-  const firstLineEnd = content.indexOf('\n');
-  const head =
-    firstLineEnd >= 0 ? content.slice(0, firstLineEnd + 1) : '#EXTM3U\n';
-  const targetDuration =
-    content.match(/#EXT-X-TARGETDURATION:(\d+)/)?.[1] ?? '6';
-  const tail = content.slice(idx + marker.length);
-  return (
-    head +
-    `#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${targetDuration}\n` +
-    `#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0` +
-    tail
-  );
+
+  // 标出广告块：短 + (换了一路片源 或 明文夹在加密段之间)
+  const isAd = chunks.map((c, i) => {
+    if (c.dur <= 0 || c.dur > AD_MAX_SECONDS) return false;
+    const prev = chunks[i - 1];
+    const next = chunks[i + 1];
+    const plain =
+      c.method === 'NONE' || c.method === '';
+    const prevAes = prev ? prev.method.startsWith('AES') : false;
+    const nextAes = next ? next.method.startsWith('AES') : false;
+    const dirChanged =
+      (prev ? prev.dir !== c.dir : false) || (next ? next.dir !== c.dir : false);
+    return dirChanged || (plain && (prevAes || nextAes));
+  });
+
+  // 不能把整片剥空
+  if (isAd.every((x) => x)) {
+    return content;
+  }
+  const kept = chunks.filter((c, i) => !isAd[i]);
+  if (kept.length === chunks.length) {
+    return content;
+  }
+
+  // 重建：保留原始文件头（EXTM3U / VERSION / TARGETDURATION / PLAYLIST-TYPE / MEDIA-SEQUENCE），
+  // 丢掉被剥段和它周围的 DISCONTINUITY，让时间轴连续
+  const head: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t.startsWith('#EXT-X-DISCONTINUITY') || t.startsWith('#EXTINF:')) break;
+    if (t && !t.startsWith('#EXT-X-KEY:')) head.push(lines[i]);
+  }
+  const out: string[] = head.length ? head : ['#EXTM3U'];
+    let lastKeyLine: string | null = null;
+    kept.forEach((c, idx) => {
+      if (idx > 0 && c.disc) out.push('#EXT-X-DISCONTINUITY');
+      // 段块可能靠继承来的密钥（没有自己的 EXT-X-KEY 行），保持与上一块一致
+      const keyLine = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
+      if (keyLine) out.push(keyLine);
+      if (keyLine) lastKeyLine = keyLine;
+      for (const s of c.segs) {
+        out.push(s[0]);
+        out.push(s[1]);
+      }
+    });
+    return out.join('\n');
 }
 
 function rewriteM3U8Content(content: string, baseUrl: string, allowCORS: boolean) {
