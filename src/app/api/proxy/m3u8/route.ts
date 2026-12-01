@@ -177,9 +177,11 @@ function splitHlsChunks(lines: string[]): HlsChunk[] {
       continue;
     }
     // 其他 # 开头的标签（EXT-X-MAP / EXT-X-BYTERANGE / EXT-X-PROGRAM-DATE-TIME 等）
-    // 原样记下来，重建时按顺序吐回去
+    // 原样记下来，重建时按顺序吐回去。
+    // 例外：#EXT-X-ENDLIST 是「整个列表结束」的标记，绝不能混进块里，
+    // 否则重建后它会出现在列表中间，播放器读到就以为播完了（表现为只播几秒）。
     if (line.startsWith('#')) {
-      cur.prefix.push(raw);
+      if (!line.startsWith('#EXT-X-ENDLIST')) cur.prefix.push(raw);
       continue;
     }
     if (line && !line.startsWith('#')) {
