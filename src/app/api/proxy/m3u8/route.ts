@@ -267,6 +267,8 @@ function stripInsertedAds(content: string): string {
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
     if (t.startsWith('#EXT-X-DISCONTINUITY') || t.startsWith('#EXTINF:')) break;
+    // EXT-X-ENDLIST 是 VOD 列表的结束标记，必须留到末尾，不能当普通头丢掉
+    if (t.startsWith('#EXT-X-ENDLIST')) break;
     if (t && !t.startsWith('#EXT-X-KEY:')) head.push(t);
   }
   const out: string[] = head.length ? head : ['#EXTM3U'];
@@ -294,6 +296,17 @@ function stripInsertedAds(content: string): string {
       out.push(s[0]);
       out.push(s[1]);
     }
+  }
+  // 关键：VOD 列表必须以 #EXT-X-ENDLIST 结尾。
+  // 少了它播放器会把列表当成直播流——只缓冲开头几秒就停住（用户反馈「只有 3、4 秒」）。
+  // 原源列表末尾本来就有这个标签，重建时被漏掉过。
+  // 只有原列表本身就是 VOD（带 ENDLIST 或 PLAYLIST-TYPE:VOD）才补，
+  // 真·直播流的列表是滚动的，加了 ENDLIST 会让它卡死。
+  const wasVod =
+    content.indexOf('#EXT-X-ENDLIST') >= 0 ||
+    content.indexOf('PLAYLIST-TYPE:VOD') >= 0;
+  if (wasVod && !out.includes('#EXT-X-ENDLIST')) {
+    out.push('#EXT-X-ENDLIST');
   }
   // 结尾补换行，缺了会让部分播放器解析最后一段失败
   return out.join('\n') + '\n';
