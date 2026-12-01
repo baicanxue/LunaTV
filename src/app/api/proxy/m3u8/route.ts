@@ -182,46 +182,87 @@ function stripInsertedAds(content: string): string {
   if (content.indexOf('#EXT-X-DISCONTINUITY') < 0) {
     return content;
   }
-  const lines = content.split('\n');
-  const chunks = splitHlsChunks(lines);
+  const chunks = splitHlsChunks(content.split('\n'));
+  // 主播放列表（多码率）没有 EXTINF，切成 1 块，这里直接原样返回，不能碰
   if (chunks.length < 2) {
     return content;
   }
+  // 真实插播广告的片断块只有几个到十几个。块数过多（实测有 434 块的
+  // 多镜像/多密钥轮换列表），此时任何「目录不同」的判据都会误伤，一律不碰。
+  if (chunks.length > 50) {
+    return content;
+  }
 
-  // 标出广告块。三条硬条件，任一不满足就不碰（宁可放过广告，也不能误删正片）：
-  //   A. 短：<=90s
-  //   B. 换了片源：目录与前后都不同（正片不会这样）
-  //   C. 加密方式与相邻块不一致：明文夹在 AES 之间，或反过来
-  const isAd = chunks.map((c, i) => {
-    if (c.dur <= 0 || c.dur > AD_MAX_SECONDS) return false;
-    const prev = chunks[i - 1];
-    const next = chunks[i + 1];
-    // 必须至少有一侧邻块可对照
-    if (!prev && !next) return false;
-    const aes = c.method.startsWith('AES');
-    const prevAes = prev ? prev.method.startsWith('AES') : false;
-    const nextAes = next ? next.method.startsWith('AES') : false;
-    // 片头/片尾广告：只缺一侧邻块，规则是「短 + 换了片源 + 加密方式与邻块不同」
-    if (!prev || !next) {
-      const nb = (prev || next)!;
-      const sameCrypt = nb.method.startsWith('AES') === aes;
-      return nb.dir !== c.dir && !sameCrypt;
+  /**
+   * 广告的本质是「同一段素材反复插播」：同一个广告在一集里出现多次，
+   * 每次的时长和分片数完全一致。正片各块几乎不会完全相同。
+   *
+   * 所以判据是「块指纹重复出现」，而不是「块很短」——
+   * 早期用「短段 + 换了片源」判断，会把正片的短尾段误删
+   * （实测 lbapi9 一集 117s 被删到只剩 38s，表现为片长只有几秒）。
+   */
+  const fp = (c: HlsChunk) => `${Math.round(c.dur * 10)}|${c.segs.length}`;
+  const stat = new Map<string, { count: number; dur: number; idx: number[] }>();
+  chunks.forEach((c, i) => {
+    const k = fp(c);
+    let s = stat.get(k);
+    if (!s) {
+      s = { count: 0, dur: 0, idx: [] };
+      stat.set(k, s);
     }
-    const switchedSource = prev.dir !== c.dir && next.dir !== c.dir;
-    const cryptoMismatch = prevAes !== aes || nextAes !== aes;
-    return switchedSource || cryptoMismatch;
+    s.count++;
+    s.dur += c.dur;
+    s.idx.push(i);
   });
 
-  // 不能把整片剥空
-  if (isAd.every((x) => x)) {
-    return content;
-  }
-  const kept = chunks.filter((c, i) => !isAd[i]);
-  if (kept.length === chunks.length) {
+  const totalDur = chunks.reduce((a, c) => a + c.dur, 0);
+  if (totalDur <= 0) {
     return content;
   }
 
-  // 重建：保留原始文件头（EXTM3U / VERSION / TARGETDURATION / PLAYLIST-TYPE / MEDIA-SEQUENCE）
+  // 主内容目录 = 按总时长占比最大的目录
+  const dirDur = new Map<string, number>();
+  for (const c of chunks) {
+    dirDur.set(c.dir, (dirDur.get(c.dir) ?? 0) + c.dur);
+  }
+  let mainDir = '';
+  let mainDur = -1;
+  for (const [d, v] of dirDur) {
+    if (v > mainDur) {
+      mainDur = v;
+      mainDir = d;
+    }
+  }
+
+  const isAd = new Array<boolean>(chunks.length).fill(false);
+  let adDur = 0;
+  let adCount = 0;
+  for (const s of stat.values()) {
+    if (s.count < 2) continue; // 只出现一次 → 不是插播
+    const d = chunks[s.idx[0]].dur;
+    if (d <= 0 || d > AD_MAX_SECONDS) continue; // 广告都是短块
+    // 必须来自与主内容不同的片源目录；同目录的重复短块是正片特征，不能动
+    if (!s.idx.some((i) => chunks[i].dir !== mainDir)) continue;
+    for (const i of s.idx) {
+      isAd[i] = true;
+      adDur += chunks[i].dur;
+      adCount++;
+    }
+  }
+
+  if (adCount === 0 || adCount === chunks.length) {
+    return content;
+  }
+  // 安全阀：判得太狠说明这条片子本身同构，宁可不处理也不能删错
+  if (adCount > chunks.length * 0.7) {
+    return content;
+  }
+  if (adDur > totalDur * 0.85) {
+    return content;
+  }
+
+  // 重建：保留原始文件头
+  const lines = content.split('\n');
   const head: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
@@ -230,21 +271,20 @@ function stripInsertedAds(content: string): string {
   }
   const out: string[] = head.length ? head : ['#EXTM3U'];
 
-  // 关键：剥掉广告后必须「无缝」。
-  // 1) 相邻块之间的 DISCONTINUITY 只在密钥方式或片源目录真的变了时才写；
-  //    纯广告造成的分隔一律抹掉，否则播放器重置时间轴 → 进度条跳变、定位不准。
-  // 2) 块之间补齐密钥行：块可能靠继承，自己没有 EXT-X-KEY。
+  // 相邻块之间只有在「密钥方式」或「片源目录」真的变了时才写 DISCONTINUITY。
+  // 纯广告造成的分隔一律抹掉，否则播放器会重置时间轴 → 进度条跳变、定位不准。
+  const kept = chunks.filter((_, i) => !isAd[i]);
   let lastKeyLine: string | null = null;
   for (let i = 0; i < kept.length; i++) {
     const c = kept[i];
     const prev = i > 0 ? kept[i - 1] : null;
-    if (prev !== null) {
+    if (prev) {
       const aes = c.method.startsWith('AES');
       const prevAes = prev.method.startsWith('AES');
-      const keyChanged = prev.method !== c.method && !(aes && prevAes);
-      const dirChanged = prev.dir !== c.dir;
-      if (keyChanged || dirChanged) out.push('#EXT-X-DISCONTINUITY');
+      const keyChanged = !(aes && prevAes) && prev.method !== c.method;
+      if (keyChanged || prev.dir !== c.dir) out.push('#EXT-X-DISCONTINUITY');
     }
+    // 块可能靠继承拿密钥，自己没有 EXT-X-KEY，要补齐
     const keyLine: string | null = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
     if (keyLine) {
       out.push(keyLine);
