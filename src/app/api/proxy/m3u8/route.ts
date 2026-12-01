@@ -43,7 +43,9 @@ export async function GET(request: Request) {
 
     const contentType = response.headers.get('Content-Type') || '';
     // rewrite m3u8
-    if (contentType.toLowerCase().includes('mpegurl') || contentType.toLowerCase().includes('octet-stream')) {
+    // 用正则匹配所有 mpegurl 变体（application/vnd.apple.mpegURL、application/x-mpegURL、
+    // audio/mpegurl 等），只写死 includes('mpegurl') 会因为大小写/前缀不同漏掉。
+    if (/mpegurl|octet-stream/i.test(contentType)) {
       // 获取最终的响应URL（处理重定向后的URL）
       const finalUrl = response.url;
       const m3u8Content = await response.text();
@@ -125,6 +127,14 @@ type HlsChunk = {
   dur: number;
   dir: string; // 首段 URI 的目录，用来判断是不是另一路片源
   method: string; // NONE / AES-128 / ''
+  /**
+   * 本块内不属于 EXTINF/KEY/DISCONTINUITY 的标签行，按出现顺序保留。
+   * 必须原样带出去，否则会丢数据：
+   * - #EXT-X-MAP 是 fMP4 的初始化段，丢了整片无法解码
+   * - #EXT-X-BYTERANGE 是分片字节范围，丢了分片就错位
+   * - #EXT-X-PROGRAM-DATE-TIME 影响时间轴对齐
+   */
+  prefix: string[];
 };
 
 const AD_MAX_SECONDS = 90;
@@ -144,6 +154,7 @@ function splitHlsChunks(lines: string[]): HlsChunk[] {
     dur: 0,
     dir: '',
     method: '',
+    prefix: [],
   };
   let pendingExtinf: string | null = null;
   for (let i = 0; i < lines.length; i++) {
@@ -151,7 +162,7 @@ function splitHlsChunks(lines: string[]): HlsChunk[] {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-DISCONTINUITY')) {
       chunks.push(cur);
-      cur = { disc: true, key: null, segs: [], dur: 0, dir: '', method: cur.method };
+      cur = { disc: true, key: null, segs: [], dur: 0, dir: '', method: cur.method, prefix: [] };
       pendingExtinf = null;
       continue;
     }
@@ -163,6 +174,12 @@ function splitHlsChunks(lines: string[]): HlsChunk[] {
     }
     if (line.startsWith('#EXTINF:')) {
       pendingExtinf = raw;
+      continue;
+    }
+    // 其他 # 开头的标签（EXT-X-MAP / EXT-X-BYTERANGE / EXT-X-PROGRAM-DATE-TIME 等）
+    // 原样记下来，重建时按顺序吐回去
+    if (line.startsWith('#')) {
+      cur.prefix.push(raw);
       continue;
     }
     if (line && !line.startsWith('#')) {
@@ -220,7 +237,9 @@ function stripInsertedAds(content: string): string {
     return content;
   }
 
-  // 主内容目录 = 按总时长占比最大的目录
+  // 主内容目录 = 总时长占比最大的目录（正片通常远多于广告）。
+  // 但小样本/极端情况下广告总量可能反超，所以要交叉校验：
+  // 若「最长单块」所在的目录总时长也不小（>=40%），以最长块的目录为准。
   const dirDur = new Map<string, number>();
   for (const c of chunks) {
     dirDur.set(c.dir, (dirDur.get(c.dir) ?? 0) + c.dur);
@@ -233,6 +252,15 @@ function stripInsertedAds(content: string): string {
       mainDir = d;
     }
   }
+  // 最长单块所属目录：正片段几乎总是整条里最长的一块
+  let longest = chunks[0];
+  for (const c of chunks) if (c.dur > longest.dur) longest = c;
+  const longestDirDur = dirDur.get(longest.dir) ?? 0;
+  const totalDurAll = chunks.reduce((a, c) => a + c.dur, 0);
+  if (longest.dir && longest.dir !== mainDir && longestDirDur >= totalDurAll * 0.4) {
+    mainDir = longest.dir;
+    mainDur = longestDirDur;
+  }
 
   const isAd = new Array<boolean>(chunks.length).fill(false);
   let adDur = 0;
@@ -241,6 +269,11 @@ function stripInsertedAds(content: string): string {
     if (s.count < 2) continue; // 只出现一次 → 不是插播
     const d = chunks[s.idx[0]].dur;
     if (d <= 0 || d > AD_MAX_SECONDS) continue; // 广告都是短块
+    // 广告块必须比「主内容里最长的块」短。
+    // 阈值取 0.6 而不是更小：实测 slapibf 正片块 71.7s、广告块 25.8s（36%），
+    // 阈值若取 25% 就会漏掉广告。真正区分广告与正片的是「重复指纹」，
+    // 这一条只用来挡「主内容整段被 SHORT 误判」的极端情况，从宽即可。
+    if (longest.dur > 0 && d > longest.dur * 0.6) continue;
     // 必须来自与主内容不同的片源目录；同目录的重复短块是正片特征，不能动
     if (!s.idx.some((i) => chunks[i].dir !== mainDir)) continue;
     for (const i of s.idx) {
@@ -261,15 +294,18 @@ function stripInsertedAds(content: string): string {
     return content;
   }
 
-  // 重建：保留原始文件头
+  // 重建：保留原始文件头。
+  // 注意 EXT-X-MAP 可能出现在头部（fMP4 初始化段），也可能在块内，两种都要保留；
+  // EXT-X-ENDLIST 是 VOD 结束标记，统一放到末尾补，不能当普通头丢掉。
   const lines = content.split('\n');
   const head: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
+    if (!t) continue;
     if (t.startsWith('#EXT-X-DISCONTINUITY') || t.startsWith('#EXTINF:')) break;
-    // EXT-X-ENDLIST 是 VOD 列表的结束标记，必须留到末尾，不能当普通头丢掉
     if (t.startsWith('#EXT-X-ENDLIST')) break;
-    if (t && !t.startsWith('#EXT-X-KEY:')) head.push(t);
+    if (t.startsWith('#EXT-X-KEY:')) continue; // 密钥由块自己按需补
+    head.push(t);
   }
   const out: string[] = head.length ? head : ['#EXTM3U'];
 
@@ -286,6 +322,8 @@ function stripInsertedAds(content: string): string {
       const keyChanged = !(aes && prevAes) && prev.method !== c.method;
       if (keyChanged || prev.dir !== c.dir) out.push('#EXT-X-DISCONTINUITY');
     }
+    // 块内的其它标签（MAP / BYTERANGE / PROGRAM-DATE-TIME 等）按原顺序先吐出来
+    for (const p of c.prefix) out.push(p);
     // 块可能靠继承拿密钥，自己没有 EXT-X-KEY，要补齐
     const keyLine: string | null = c.key ?? (c.method.startsWith('AES') ? lastKeyLine : null);
     if (keyLine) {
